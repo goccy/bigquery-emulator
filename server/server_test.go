@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/parquet-go/parquet-go"
 	bigqueryv2 "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
@@ -4794,6 +4796,568 @@ func TestExportDataStatement(t *testing.T) {
 		st, err := job.Wait(ctx)
 		if err == nil && st.Err() == nil {
 			t.Fatal("EXPORT DATA without `uri` should fail")
+		}
+	})
+}
+
+// TestBytesBase64RoundTrip checks that BYTES values are not double-base64
+// encoded across insertAll (#498), async query jobs, JSON/CSV/Parquet load
+// jobs, repeated and nested fields, and query parameters.
+func TestBytesBase64RoundTrip(t *testing.T) {
+	const (
+		projectID = "test"
+		datasetID = "bytes_ds"
+		tableID   = "payloads"
+	)
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.Load(
+		server.StructSource(
+			types.NewProject(
+				projectID,
+				types.NewDataset(
+					datasetID,
+					types.NewTable(
+						tableID,
+						[]*types.Column{
+							types.NewColumn("id", types.INT64),
+							types.NewColumn("data", types.BYTES),
+							types.NewColumn("parts", types.BYTES, types.ColumnMode(types.RepeatedMode)),
+							types.NewColumn(
+								"meta",
+								types.STRUCT,
+								types.ColumnFields(
+									types.NewColumn("raw", types.BYTES),
+									types.NewColumn("nested_parts", types.BYTES, types.ColumnMode(types.RepeatedMode)),
+								),
+							),
+							types.NewColumn(
+								"entries",
+								types.STRUCT,
+								types.ColumnMode(types.RepeatedMode),
+								types.ColumnFields(
+									types.NewColumn("raw", types.BYTES),
+								),
+							),
+						},
+						nil,
+					),
+				),
+			),
+		),
+	); err != nil {
+		t.Fatal(err)
+	}
+	testServer := bqServer.TestServer()
+	defer func() {
+		testServer.Close()
+		bqServer.Stop(ctx)
+	}()
+
+	client, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	wantBytes := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	wantB64 := base64.StdEncoding.EncodeToString(wantBytes) // "AAECAwQFBgc="
+	partA := []byte{0xde, 0xad}
+	partB := []byte{0xbe, 0xef}
+	nestedBytes := []byte{0x0a, 0x0b, 0x0c}
+
+	mustBytes := func(t *testing.T, label string, v bigquery.Value) []byte {
+		t.Helper()
+		b, ok := v.([]byte)
+		if !ok {
+			t.Fatalf("%s: got %T (%#v), want []byte", label, v, v)
+		}
+		return b
+	}
+	mustInt64 := func(t *testing.T, label string, v bigquery.Value) int64 {
+		t.Helper()
+		n, ok := v.(int64)
+		if !ok {
+			t.Fatalf("%s: got %T (%#v), want int64", label, v, v)
+		}
+		return n
+	}
+
+	t.Run("tabledata.insertAll scalar, empty, null, repeated, and nested BYTES", func(t *testing.T) {
+		inserter := client.Dataset(datasetID).Table(tableID).Inserter()
+		if err := inserter.Put(ctx, []valueRow{
+			{
+				"id":    int64(1),
+				"data":  wantBytes,
+				"parts": [][]byte{partA, partB},
+				"meta": map[string]bigquery.Value{
+					"raw":          nestedBytes,
+					"nested_parts": [][]byte{partA, partB},
+				},
+				"entries": []map[string]bigquery.Value{
+					{"raw": partA},
+					{"raw": partB},
+				},
+			},
+			{
+				"id":      int64(2),
+				"data":    []byte{},
+				"parts":   [][]byte{},
+				"meta":    map[string]bigquery.Value{"raw": nil, "nested_parts": [][]byte{}},
+				"entries": []map[string]bigquery.Value{},
+			},
+			{
+				"id":      int64(3),
+				"data":    nil,
+				"parts":   [][]byte{},
+				"meta":    nil,
+				"entries": []map[string]bigquery.Value{},
+			},
+		}); err != nil {
+			t.Fatalf("insertAll: %v", err)
+		}
+
+		it, err := client.Query(fmt.Sprintf(
+			"SELECT id, BYTE_LENGTH(data), data, parts, meta.raw, BYTE_LENGTH(parts[SAFE_OFFSET(0)]), BYTE_LENGTH(meta.raw), BYTE_LENGTH(meta.nested_parts[SAFE_OFFSET(1)]), meta.nested_parts[SAFE_OFFSET(1)], BYTE_LENGTH(entries[SAFE_OFFSET(0)].raw), entries[SAFE_OFFSET(0)].raw FROM `%s.%s` ORDER BY id",
+			datasetID, tableID,
+		)).Read(ctx)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		var rows [][]bigquery.Value
+		for {
+			var row []bigquery.Value
+			if err := it.Next(&row); err == iterator.Done {
+				break
+			} else if err != nil {
+				t.Fatalf("next: %v", err)
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) != 3 {
+			t.Fatalf("got %d rows, want 3", len(rows))
+		}
+
+		// Row 1: scalar, repeated, struct<bytes>, struct<array<bytes>>, array<struct<bytes>>.
+		if gotLen := mustInt64(t, "row 1 BYTE_LENGTH(data)", rows[0][1]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("row 1 BYTE_LENGTH(data) = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "row 1 data", rows[0][2]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("row 1 data = %x (%q), want %x", got, string(got), wantBytes)
+		}
+		gotParts, ok := rows[0][3].([]bigquery.Value)
+		if !ok || len(gotParts) != 2 {
+			t.Fatalf("row 1 parts = %#v, want 2 elements", rows[0][3])
+		}
+		if !bytes.Equal(mustBytes(t, "row 1 parts[0]", gotParts[0]), partA) ||
+			!bytes.Equal(mustBytes(t, "row 1 parts[1]", gotParts[1]), partB) {
+			t.Errorf("row 1 parts = %#v, want [%x %x]", gotParts, partA, partB)
+		}
+		if gotNested := mustBytes(t, "row 1 meta.raw", rows[0][4]); !bytes.Equal(gotNested, nestedBytes) {
+			t.Errorf("row 1 meta.raw = %x, want %x", gotNested, nestedBytes)
+		}
+		if gotPartLen := mustInt64(t, "row 1 BYTE_LENGTH(parts[0])", rows[0][5]); gotPartLen != int64(len(partA)) {
+			t.Errorf("row 1 BYTE_LENGTH(parts[0]) = %d, want %d", gotPartLen, len(partA))
+		}
+		if gotNestedLen := mustInt64(t, "row 1 BYTE_LENGTH(meta.raw)", rows[0][6]); gotNestedLen != int64(len(nestedBytes)) {
+			t.Errorf("row 1 BYTE_LENGTH(meta.raw) = %d, want %d", gotNestedLen, len(nestedBytes))
+		}
+		if gotNP := mustInt64(t, "row 1 BYTE_LENGTH(meta.nested_parts[1])", rows[0][7]); gotNP != int64(len(partB)) {
+			t.Errorf("row 1 BYTE_LENGTH(meta.nested_parts[1]) = %d, want %d", gotNP, len(partB))
+		}
+		if gotNPVal := mustBytes(t, "row 1 meta.nested_parts[1]", rows[0][8]); !bytes.Equal(gotNPVal, partB) {
+			t.Errorf("row 1 meta.nested_parts[1] = %x, want %x", gotNPVal, partB)
+		}
+		if gotEntryLen := mustInt64(t, "row 1 BYTE_LENGTH(entries[0].raw)", rows[0][9]); gotEntryLen != int64(len(partA)) {
+			t.Errorf("row 1 BYTE_LENGTH(entries[0].raw) = %d, want %d", gotEntryLen, len(partA))
+		}
+		if gotEntryVal := mustBytes(t, "row 1 entries[0].raw", rows[0][10]); !bytes.Equal(gotEntryVal, partA) {
+			t.Errorf("row 1 entries[0].raw = %x, want %x", gotEntryVal, partA)
+		}
+
+		// Row 2: empty []byte{} must stay empty non-NULL BYTES (length 0), not NULL.
+		if gotLen := mustInt64(t, "row 2 BYTE_LENGTH(data)", rows[1][1]); gotLen != 0 {
+			t.Errorf("row 2 BYTE_LENGTH(data) = %d, want 0", gotLen)
+		}
+		if got := mustBytes(t, "row 2 data", rows[1][2]); len(got) != 0 {
+			t.Errorf("row 2 data = %#v, want empty []byte", got)
+		}
+
+		// Row 3: NULL stays NULL.
+		if rows[2][2] != nil {
+			t.Errorf("row 3 data = %#v, want nil", rows[2][2])
+		}
+	})
+
+	t.Run("jobs.insert dynamic destination table tabledata.list preserves single base64", func(t *testing.T) {
+		status, jobBody := httpJSON(t, http.MethodPost,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/jobs", testServer.URL, projectID),
+			fmt.Sprintf(`{"jobReference":{"jobId":"job-bytes-dynamic"},"configuration":{"query":{"query":"SELECT data FROM %s.%s WHERE id = 1","useLegacySql":false}}}`, datasetID, tableID),
+			nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("jobs.insert status = %d, body = %v", status, jobBody)
+		}
+		jobRef, ok := jobBody["jobReference"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing jobReference: %v", jobBody)
+		}
+		jobID, _ := jobRef["jobId"].(string)
+
+		status, qrBody := httpJSON(t, http.MethodGet,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/queries/%s", testServer.URL, projectID, jobID),
+			"", nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("jobs.getQueryResults status = %d, body = %v", status, qrBody)
+		}
+		if qrRows := queryRows(t, qrBody); len(qrRows) != 1 || qrRows[0][0] != wantB64 {
+			t.Errorf("jobs.getQueryResults = %v, want [[%s]]", qrRows, wantB64)
+		}
+
+		cfg, _ := jobBody["configuration"].(map[string]any)
+		qCfg, _ := cfg["query"].(map[string]any)
+		dest, ok := qCfg["destinationTable"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing destinationTable: %v", jobBody)
+		}
+		status, tdBody := httpJSON(t, http.MethodGet,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/datasets/%s/tables/%s/data",
+				testServer.URL, dest["projectId"], dest["datasetId"], dest["tableId"]),
+			"", nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("tabledata.list status = %d, body = %v", status, tdBody)
+		}
+		if tdRows := queryRows(t, tdBody); len(tdRows) != 1 || tdRows[0][0] != wantB64 {
+			t.Errorf("dynamic destination tabledata.list = %v, want [[%s]]", tdRows, wantB64)
+		}
+	})
+
+	t.Run("jobs.insert explicit destinationTable preserves BYTES", func(t *testing.T) {
+		q := client.Query(fmt.Sprintf("SELECT id, data FROM `%s.%s` WHERE id = 1", datasetID, tableID))
+		q.Dst = client.Dataset(datasetID).Table("payloads_copy")
+		job, err := q.Run(ctx)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		st, err := job.Wait(ctx)
+		if err != nil || st.Err() != nil {
+			t.Fatalf("Wait: %v / %v", err, st.Err())
+		}
+		it, err := client.Query(fmt.Sprintf("SELECT BYTE_LENGTH(data), data FROM `%s.payloads_copy`", datasetID)).Read(ctx)
+		if err != nil {
+			t.Fatalf("read copy: %v", err)
+		}
+		var row []bigquery.Value
+		if err := it.Next(&row); err != nil {
+			t.Fatalf("next copy: %v", err)
+		}
+		if gotLen := mustInt64(t, "destination BYTE_LENGTH(data)", row[0]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("destination table BYTE_LENGTH(data) = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "destination data", row[1]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("destination table data = %x, want %x", got, wantBytes)
+		}
+	})
+
+	t.Run("BYTES query parameters (scalar, empty, null, ARRAY, STRUCT, invalid base64)", func(t *testing.T) {
+		// Scalar non-empty BYTES parameter.
+		q := client.Query("SELECT BYTE_LENGTH(@p), @p")
+		q.Parameters = []bigquery.QueryParameter{
+			{Name: "p", Value: wantBytes},
+		}
+		it, err := q.Read(ctx)
+		if err != nil {
+			t.Fatalf("scalar param query: %v", err)
+		}
+		var row []bigquery.Value
+		if err := it.Next(&row); err != nil {
+			t.Fatalf("scalar param next: %v", err)
+		}
+		if gotLen := mustInt64(t, "BYTE_LENGTH(@p)", row[0]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("BYTE_LENGTH(@p) = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "@p", row[1]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("@p = %x, want %x", got, wantBytes)
+		}
+
+		// Scalar empty BYTES parameter (explicit JSON "value": "") stays length 0, not NULL.
+		// Note: Go's cloud.google.com/go/bigquery omits empty Value due to omitempty,
+		// so send the REST wire shape directly to exercise empty base64 "".
+		status, emptyResp := httpJSON(t, http.MethodPost,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/queries", testServer.URL, projectID),
+			`{"query":"SELECT BYTE_LENGTH(@p), @p IS NULL, @p","useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"p","parameterType":{"type":"BYTES"},"parameterValue":{"value":""}}]}`,
+			nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("empty BYTES param status = %d, body = %v", status, emptyResp)
+		}
+		if gotRows := queryRows(t, emptyResp); len(gotRows) != 1 || gotRows[0][0] != "0" || gotRows[0][1] != "false" || gotRows[0][2] != "" {
+			t.Errorf("empty BYTES param = %v, want [[0 false ]]", gotRows)
+		}
+
+		// Scalar NULL BYTES parameter via REST.
+		status, nullResp := httpJSON(t, http.MethodPost,
+			fmt.Sprintf("%s/bigquery/v2/projects/%s/queries", testServer.URL, projectID),
+			`{"query":"SELECT @p IS NULL","useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"p","parameterType":{"type":"BYTES"},"parameterValue":{"value":null}}]}`,
+			nil,
+		)
+		if status != http.StatusOK {
+			t.Fatalf("null BYTES param status = %d, body = %v", status, nullResp)
+		}
+		if gotRows := queryRows(t, nullResp); len(gotRows) != 1 || gotRows[0][0] != "true" {
+			t.Errorf("NULL BYTES param IS NULL = %v, want [[true]]", gotRows)
+		}
+
+		// Non-empty ARRAY<BYTES> parameter with IN UNNEST against stored table column.
+		qArr := client.Query(fmt.Sprintf(
+			"SELECT id, BYTE_LENGTH(@items[OFFSET(0)]), @items[OFFSET(0)] FROM `%s.%s` WHERE data IN UNNEST(@items)",
+			datasetID, tableID,
+		))
+		qArr.Parameters = []bigquery.QueryParameter{
+			{Name: "items", Value: [][]byte{wantBytes, partA}},
+		}
+		itArr, err := qArr.Read(ctx)
+		if err != nil {
+			t.Fatalf("ARRAY<BYTES> param query: %v", err)
+		}
+		var arrRow []bigquery.Value
+		if err := itArr.Next(&arrRow); err != nil {
+			t.Fatalf("ARRAY<BYTES> param next: %v", err)
+		}
+		if gotID := mustInt64(t, "ARRAY<BYTES> matched id", arrRow[0]); gotID != 1 {
+			t.Errorf("ARRAY<BYTES> matched id = %d, want 1", gotID)
+		}
+		if gotLen := mustInt64(t, "ARRAY<BYTES> BYTE_LENGTH", arrRow[1]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("ARRAY<BYTES> BYTE_LENGTH = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "ARRAY<BYTES> elem 0", arrRow[2]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("ARRAY<BYTES> elem 0 = %x, want %x", got, wantBytes)
+		}
+
+		// Empty ARRAY<BYTES> parameter.
+		qEmptyArr := client.Query("SELECT ARRAY_LENGTH(@items)")
+		qEmptyArr.Parameters = []bigquery.QueryParameter{
+			{Name: "items", Value: [][]byte{}},
+		}
+		itEmptyArr, err := qEmptyArr.Read(ctx)
+		if err != nil {
+			t.Fatalf("empty ARRAY<BYTES> param query: %v", err)
+		}
+		var emptyArrRow []bigquery.Value
+		if err := itEmptyArr.Next(&emptyArrRow); err != nil {
+			t.Fatalf("empty ARRAY<BYTES> next: %v", err)
+		}
+		if gotLen := mustInt64(t, "empty ARRAY_LENGTH", emptyArrRow[0]); gotLen != 0 {
+			t.Errorf("empty ARRAY_LENGTH(@items) = %d, want 0", gotLen)
+		}
+
+		// Invalid base64 BYTES query parameters (scalar, ARRAY, STRUCT) must fail closed.
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{
+				name: "scalar",
+				body: `{"query":"SELECT @p","useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"p","parameterType":{"type":"BYTES"},"parameterValue":{"value":"!!!not-base64!!!"}}]}`,
+			},
+			{
+				name: "array",
+				body: `{"query":"SELECT @p","useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"p","parameterType":{"type":"ARRAY","arrayType":{"type":"BYTES"}},"parameterValue":{"arrayValues":[{"value":"!!!not-base64!!!"}]}}]}`,
+			},
+			{
+				name: "struct",
+				body: `{"query":"SELECT @s IS NULL","useLegacySql":false,"parameterMode":"NAMED","queryParameters":[{"name":"s","parameterType":{"type":"STRUCT","structTypes":[{"name":"raw","type":{"type":"BYTES"}}]},"parameterValue":{"structValues":{"raw":{"value":"!!!not-base64!!!"}}}}]}`,
+			},
+		} {
+			status, _ := httpJSON(t, http.MethodPost,
+				fmt.Sprintf("%s/bigquery/v2/projects/%s/queries", testServer.URL, projectID),
+				tc.body,
+				nil,
+			)
+			if status == http.StatusOK {
+				t.Errorf("invalid base64 %s BYTES query parameter succeeded (HTTP 200), want error", tc.name)
+			}
+		}
+	})
+
+	t.Run("NEWLINE_DELIMITED_JSON load job decodes base64 BYTES", func(t *testing.T) {
+		ndjson := fmt.Sprintf(`{"id":10,"data":"%s"}`+"\n", wantB64)
+		src := bigquery.NewReaderSource(strings.NewReader(ndjson))
+		src.SourceFormat = bigquery.JSON
+		src.Schema = bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "data", Type: bigquery.BytesFieldType},
+		}
+		loader := client.Dataset(datasetID).Table("loaded_json_bytes").LoaderFrom(src)
+		job, err := loader.Run(ctx)
+		if err != nil {
+			t.Fatalf("load Run: %v", err)
+		}
+		st, err := job.Wait(ctx)
+		if err != nil || st.Err() != nil {
+			t.Fatalf("load Wait: %v / %v", err, st.Err())
+		}
+		it, err := client.Query(fmt.Sprintf("SELECT BYTE_LENGTH(data), data FROM `%s.loaded_json_bytes`", datasetID)).Read(ctx)
+		if err != nil {
+			t.Fatalf("load read: %v", err)
+		}
+		var row []bigquery.Value
+		if err := it.Next(&row); err != nil {
+			t.Fatalf("load next: %v", err)
+		}
+		if gotLen := mustInt64(t, "json loaded BYTE_LENGTH", row[0]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("loaded BYTE_LENGTH(data) = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "json loaded data", row[1]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("loaded data = %x, want %x", got, wantBytes)
+		}
+	})
+
+	t.Run("CSV load job decodes base64 BYTES", func(t *testing.T) {
+		csvBody := fmt.Sprintf("id,data\n11,%s\n", wantB64)
+		src := bigquery.NewReaderSource(strings.NewReader(csvBody))
+		src.SourceFormat = bigquery.CSV
+		src.SkipLeadingRows = 1
+		src.Schema = bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "data", Type: bigquery.BytesFieldType},
+		}
+		loader := client.Dataset(datasetID).Table("loaded_csv_bytes").LoaderFrom(src)
+		job, err := loader.Run(ctx)
+		if err != nil {
+			t.Fatalf("csv load Run: %v", err)
+		}
+		st, err := job.Wait(ctx)
+		if err != nil || st.Err() != nil {
+			t.Fatalf("csv load Wait: %v / %v", err, st.Err())
+		}
+		it, err := client.Query(fmt.Sprintf("SELECT BYTE_LENGTH(data), data FROM `%s.loaded_csv_bytes`", datasetID)).Read(ctx)
+		if err != nil {
+			t.Fatalf("csv load read: %v", err)
+		}
+		var row []bigquery.Value
+		if err := it.Next(&row); err != nil {
+			t.Fatalf("csv load next: %v", err)
+		}
+		if gotLen := mustInt64(t, "csv loaded BYTE_LENGTH", row[0]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("csv loaded BYTE_LENGTH(data) = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "csv loaded data", row[1]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("csv loaded data = %x, want %x", got, wantBytes)
+		}
+	})
+
+	t.Run("PARQUET load job preserves raw binary, base64-looking ASCII, repeated/nested BYTES, and ARRAY<STRING>", func(t *testing.T) {
+		type parquetMeta struct {
+			Raw []byte `parquet:"raw"`
+		}
+		type parquetRow struct {
+			ID    int64       `parquet:"id"`
+			Data  []byte      `parquet:"data"`
+			Parts [][]byte    `parquet:"parts"`
+			Meta  parquetMeta `parquet:"meta"`
+			Tags  []string    `parquet:"tags"`
+		}
+		asciiLikeBase64 := []byte("AAAA")
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[parquetRow](&buf)
+		if _, err := w.Write([]parquetRow{
+			{ID: 1, Data: wantBytes, Parts: [][]byte{partA, partB}, Meta: parquetMeta{Raw: nestedBytes}, Tags: []string{"alpha", "beta"}},
+			{ID: 2, Data: asciiLikeBase64, Parts: [][]byte{asciiLikeBase64}, Meta: parquetMeta{Raw: asciiLikeBase64}, Tags: []string{"AAAA"}},
+		}); err != nil {
+			t.Fatalf("parquet write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("parquet close: %v", err)
+		}
+
+		src := bigquery.NewReaderSource(bytes.NewReader(buf.Bytes()))
+		src.SourceFormat = bigquery.Parquet
+		src.Schema = bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType},
+			{Name: "data", Type: bigquery.BytesFieldType},
+			{Name: "parts", Type: bigquery.BytesFieldType, Repeated: true},
+			{
+				Name: "meta",
+				Type: bigquery.RecordFieldType,
+				Schema: bigquery.Schema{
+					{Name: "raw", Type: bigquery.BytesFieldType},
+				},
+			},
+			{Name: "tags", Type: bigquery.StringFieldType, Repeated: true},
+		}
+		loader := client.Dataset(datasetID).Table("loaded_parquet_bytes").LoaderFrom(src)
+		job, err := loader.Run(ctx)
+		if err != nil {
+			t.Fatalf("parquet load Run: %v", err)
+		}
+		st, err := job.Wait(ctx)
+		if err != nil || st.Err() != nil {
+			t.Fatalf("parquet load Wait: %v / %v", err, st.Err())
+		}
+
+		it, err := client.Query(fmt.Sprintf(
+			"SELECT id, BYTE_LENGTH(data), data, BYTE_LENGTH(parts[SAFE_OFFSET(0)]), parts[SAFE_OFFSET(0)], BYTE_LENGTH(meta.raw), meta.raw, tags[SAFE_OFFSET(0)] FROM `%s.loaded_parquet_bytes` ORDER BY id",
+			datasetID,
+		)).Read(ctx)
+		if err != nil {
+			t.Fatalf("parquet load read: %v", err)
+		}
+		var rows [][]bigquery.Value
+		for {
+			var row []bigquery.Value
+			if err := it.Next(&row); err == iterator.Done {
+				break
+			} else if err != nil {
+				t.Fatalf("parquet load next: %v", err)
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("got %d parquet rows, want 2", len(rows))
+		}
+		if gotLen := mustInt64(t, "parquet row 1 BYTE_LENGTH", rows[0][1]); gotLen != int64(len(wantBytes)) {
+			t.Errorf("parquet row 1 BYTE_LENGTH = %d, want %d", gotLen, len(wantBytes))
+		}
+		if got := mustBytes(t, "parquet row 1 data", rows[0][2]); !bytes.Equal(got, wantBytes) {
+			t.Errorf("parquet row 1 data = %x, want %x", got, wantBytes)
+		}
+		if gotLen := mustInt64(t, "parquet row 1 parts[0] len", rows[0][3]); gotLen != int64(len(partA)) {
+			t.Errorf("parquet row 1 BYTE_LENGTH(parts[0]) = %d, want %d", gotLen, len(partA))
+		}
+		if got := mustBytes(t, "parquet row 1 parts[0]", rows[0][4]); !bytes.Equal(got, partA) {
+			t.Errorf("parquet row 1 parts[0] = %x, want %x", got, partA)
+		}
+		if gotLen := mustInt64(t, "parquet row 1 meta.raw len", rows[0][5]); gotLen != int64(len(nestedBytes)) {
+			t.Errorf("parquet row 1 BYTE_LENGTH(meta.raw) = %d, want %d", gotLen, len(nestedBytes))
+		}
+		if got := mustBytes(t, "parquet row 1 meta.raw", rows[0][6]); !bytes.Equal(got, nestedBytes) {
+			t.Errorf("parquet row 1 meta.raw = %x, want %x", got, nestedBytes)
+		}
+		if gotTag, ok := rows[0][7].(string); !ok || gotTag != "alpha" {
+			t.Errorf("parquet row 1 tags[0] = %#v, want \"alpha\"", rows[0][7])
+		}
+		if gotLen := mustInt64(t, "parquet row 2 BYTE_LENGTH", rows[1][1]); gotLen != int64(len(asciiLikeBase64)) {
+			t.Errorf("parquet row 2 BYTE_LENGTH = %d, want %d", gotLen, len(asciiLikeBase64))
+		}
+		if got := mustBytes(t, "parquet row 2 data", rows[1][2]); !bytes.Equal(got, asciiLikeBase64) {
+			t.Errorf("parquet row 2 data = %x (%q), want %x (%q)", got, string(got), asciiLikeBase64, string(asciiLikeBase64))
+		}
+		if got := mustBytes(t, "parquet row 2 meta.raw", rows[1][6]); !bytes.Equal(got, asciiLikeBase64) {
+			t.Errorf("parquet row 2 meta.raw = %x (%q), want %x (%q)", got, string(got), asciiLikeBase64, string(asciiLikeBase64))
+		}
+		if gotTag, ok := rows[1][7].(string); !ok || gotTag != "AAAA" {
+			t.Errorf("parquet row 2 tags[0] = %#v, want \"AAAA\"", rows[1][7])
 		}
 	})
 }
