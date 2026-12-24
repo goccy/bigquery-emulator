@@ -3,6 +3,7 @@ package contentdata
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -194,16 +195,6 @@ func (r *Repository) Query(ctx context.Context, tx *connection.Tx, projectID, da
 		if err != nil {
 			return nil, err
 		}
-		// The BigQuery REST API encodes every scalar parameter as a
-		// JSON string, regardless of its declared type. The accompanying
-		// ParameterType.Type ("INT64", "BOOL", "FLOAT64", ...) is the
-		// only signal of what Go type the analyzer needs. Predecessor
-		// drivers were lenient about implicit STRING -> INT64 coercion;
-		// googlesqlite follows the GoogleSQL spec and refuses, so coerce
-		// here instead.
-		if param.ParameterType != nil {
-			value = coerceScalarParameterValue(value, param.ParameterType.Type)
-		}
 		if param.Name != "" {
 			values = append(values, sql.Named(param.Name, value))
 		} else {
@@ -308,8 +299,10 @@ func emptyTypedArray(arrayType *bigqueryv2.QueryParameterType) interface{} {
 		return []interface{}{}
 	}
 	switch strings.ToUpper(arrayType.Type) {
-	case "STRING", "BYTES":
+	case "STRING":
 		return []string{}
+	case "BYTES":
+		return [][]byte{}
 	case "INT64", "INTEGER", "INT":
 		return []int64{}
 	case "FLOAT64", "FLOAT", "DOUBLE":
@@ -324,14 +317,12 @@ func emptyTypedArray(arrayType *bigqueryv2.QueryParameterType) interface{} {
 // coerceScalarParameterValue converts the JSON-string representation
 // of a scalar query parameter into the Go type that matches the
 // declared BigQuery parameter type. Returns the original value
-// untouched for non-scalar shapes (already converted by
-// queryParameterValueToGoValue) and for unknown / unhandled type
-// names so the caller can fall back to the analyzer's undeclared
-// inference.
-func coerceScalarParameterValue(value interface{}, paramType string) interface{} {
+// untouched for non-scalar shapes and unknown type names so the caller
+// can fall back to the analyzer's undeclared inference.
+func coerceScalarParameterValue(value interface{}, paramType string) (interface{}, error) {
 	s, ok := value.(string)
 	if !ok {
-		return value
+		return value, nil
 	}
 	upper := strings.ToUpper(paramType)
 	// An empty scalar value for a numeric or temporal parameter denotes NULL:
@@ -345,22 +336,28 @@ func coerceScalarParameterValue(value interface{}, paramType string) interface{}
 			"BOOL", "BOOLEAN",
 			"NUMERIC", "BIGNUMERIC", "DECIMAL", "BIGDECIMAL",
 			"DATE", "TIME", "DATETIME", "TIMESTAMP":
-			return nil
+			return nil, nil
 		}
 	}
 	switch upper {
 	case "INT64", "INTEGER", "INT":
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return n
+			return n, nil
 		}
 	case "FLOAT64", "FLOAT", "DOUBLE":
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return f
+			return f, nil
 		}
 	case "BOOL", "BOOLEAN":
 		if b, err := strconv.ParseBool(s); err == nil {
-			return b
+			return b, nil
 		}
+	case "BYTES":
+		decoded, err := decodeBase64Bytes(s)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode base64 BYTES query parameter: %w", err)
+		}
+		return decoded, nil
 	case "TIMESTAMP":
 		for _, layout := range []string{
 			time.RFC3339Nano,
@@ -370,7 +367,7 @@ func coerceScalarParameterValue(value interface{}, paramType string) interface{}
 			"2006-01-02 15:04:05",
 		} {
 			if t, err := time.Parse(layout, s); err == nil {
-				return t.UTC()
+				return t.UTC(), nil
 			}
 		}
 	case "DATETIME":
@@ -381,11 +378,11 @@ func coerceScalarParameterValue(value interface{}, paramType string) interface{}
 			"2006-01-02 15:04:05",
 		} {
 			if t, err := time.Parse(layout, s); err == nil {
-				return t
+				return t, nil
 			}
 		}
 	}
-	return value
+	return value, nil
 }
 
 func (r *Repository) queryParameterValueToGoValue(ptype *bigqueryv2.QueryParameterType, value *bigqueryv2.QueryParameterValue) (interface{}, error) {
@@ -397,7 +394,7 @@ func (r *Repository) queryParameterValueToGoValue(ptype *bigqueryv2.QueryParamet
 	// When the declared type is known, use it as the primary signal. This
 	// handles the empty-array and empty-struct cases where ArrayValues /
 	// StructValues are nil due to JSON omitempty on the bigqueryv2 fields.
-	if ptype != nil {
+	if ptype != nil && ptype.Type != "" {
 		switch strings.ToUpper(ptype.Type) {
 		case "ARRAY":
 			if len(value.ArrayValues) == 0 {
@@ -415,23 +412,25 @@ func (r *Repository) queryParameterValueToGoValue(ptype *bigqueryv2.QueryParamet
 		case "STRUCT":
 			fieldTypes := make(map[string]*bigqueryv2.QueryParameterType, len(ptype.StructTypes))
 			for _, ft := range ptype.StructTypes {
-				fieldTypes[ft.Name] = ft.Type
+				fieldTypes[strings.ToLower(ft.Name)] = ft.Type
 			}
 			st := make(map[string]interface{}, len(value.StructValues))
 			for k, v := range value.StructValues {
 				vCopy := v
-				elem, err := r.queryParameterValueToGoValue(fieldTypes[k], &vCopy)
+				elem, err := r.queryParameterValueToGoValue(fieldTypes[strings.ToLower(k)], &vCopy)
 				if err != nil {
 					return nil, err
 				}
 				st[k] = elem
 			}
 			return st, nil
+		default:
+			// BigQuery REST encodes every scalar parameter as a JSON string.
+			// Coerce scalars at every level (top-level, ARRAY elements, STRUCT fields).
+			return coerceScalarParameterValue(value.Value, ptype.Type)
 		}
 	}
-	// Scalar fallback: type is absent or is a scalar type. Fall back to
-	// data-driven detection for safety (e.g. recursive calls where ptype
-	// was not propagated).
+	// Scalar fallback: type is absent. Fall back to data-driven detection.
 	switch {
 	case len(value.ArrayValues) != 0:
 		arr := make([]interface{}, 0, len(value.ArrayValues))
@@ -621,11 +620,19 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 	if err != nil {
 		return err
 	}
+	defer stmt.Close()
+
+	// Precompile per-column BYTES decoders once before iterating rows so
+	// tables without BYTES columns incur zero schema walks or allocations.
+	bytesDecoders := make([]*bytesDecoder, len(columns))
+	for i, column := range columns {
+		bytesDecoders[i] = compileBytesDecoder(column)
+	}
 
 	for _, data := range table.Data {
 		values := make([]interface{}, 0, len(table.Columns))
 
-		for _, column := range columns {
+		for i, column := range columns {
 			value, found := data[column.Name]
 			if !found || value == nil {
 				values = append(values, nil)
@@ -654,6 +661,13 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 				}
 			}
 
+			if dec := bytesDecoders[i]; dec != nil {
+				var err error
+				value, err = dec.decode(value)
+				if err != nil {
+					return err
+				}
+			}
 			values = append(values, value)
 		}
 
@@ -663,6 +677,204 @@ func (r *Repository) AddTableData(ctx context.Context, tx *connection.Tx, projec
 	}
 
 	return nil
+}
+
+func decodeBase64Bytes(s string) ([]byte, error) {
+	decoded, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	if decoded == nil {
+		// Preserve empty b"" as a non-nil []byte so googlesqlite does not treat it as NULL.
+		return []byte{}, nil
+	}
+	return decoded, nil
+}
+
+// bytesDecoder converts REST base64 strings to raw []byte for BYTES columns
+// (including repeated and nested struct fields). Raw []byte inputs pass
+// through unchanged.
+type bytesDecoder struct {
+	columnName    string
+	isBytes       bool
+	isRepeated    bool
+	elem          *bytesDecoder
+	fieldsByLower map[string]*bytesDecoder
+}
+
+func compileBytesDecoder(column *types.Column) *bytesDecoder {
+	if column == nil {
+		return nil
+	}
+	if strings.EqualFold(string(column.Mode), string(types.RepeatedMode)) {
+		elemCol := *column
+		elemCol.Mode = types.NullableMode
+		elem := compileBytesDecoder(&elemCol)
+		if elem == nil {
+			return nil
+		}
+		return &bytesDecoder{
+			columnName: column.Name,
+			isRepeated: true,
+			elem:       elem,
+		}
+	}
+	if strings.EqualFold(string(column.Type), string(types.BYTES)) {
+		return &bytesDecoder{
+			columnName: column.Name,
+			isBytes:    true,
+		}
+	}
+	if strings.EqualFold(string(column.Type), string(types.STRUCT)) ||
+		strings.EqualFold(string(column.Type), string(types.RECORD)) {
+		var fieldsByLower map[string]*bytesDecoder
+		for _, f := range column.Fields {
+			if child := compileBytesDecoder(f); child != nil {
+				if fieldsByLower == nil {
+					fieldsByLower = make(map[string]*bytesDecoder, len(column.Fields))
+				}
+				fieldsByLower[strings.ToLower(f.Name)] = child
+			}
+		}
+		if len(fieldsByLower) == 0 {
+			return nil
+		}
+		return &bytesDecoder{
+			columnName:    column.Name,
+			fieldsByLower: fieldsByLower,
+		}
+	}
+	return nil
+}
+
+func (d *bytesDecoder) decode(value interface{}) (interface{}, error) {
+	if d == nil || value == nil {
+		return value, nil
+	}
+	if d.isRepeated {
+		// Reject a bare []byte passed to an ARRAY column rather than unpacking its uint8 elements.
+		if _, isRawBytes := value.([]byte); isRawBytes {
+			return nil, fmt.Errorf("invalid []byte value for REPEATED column %s", d.columnName)
+		}
+		switch s := value.(type) {
+		case [][]byte:
+			if s == nil {
+				return nil, nil
+			}
+			if d.elem.isBytes {
+				out := make([]interface{}, len(s))
+				for i, b := range s {
+					if b != nil {
+						out[i] = b
+					}
+				}
+				return out, nil
+			}
+		case []string:
+			if s == nil {
+				return nil, nil
+			}
+			if d.elem.isBytes {
+				out := make([]interface{}, len(s))
+				for i, item := range s {
+					decoded, err := decodeBase64Bytes(item)
+					if err != nil {
+						return nil, fmt.Errorf("failed to decode base64 BYTES value for column %s: %w", d.columnName, err)
+					}
+					out[i] = decoded
+				}
+				return out, nil
+			}
+		case []interface{}:
+			if s == nil {
+				return nil, nil
+			}
+			out := make([]interface{}, len(s))
+			for i, item := range s {
+				decoded, err := d.elem.decode(item)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = decoded
+			}
+			return out, nil
+		}
+		rv := reflect.ValueOf(value)
+		if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+			return value, nil
+		}
+		if rv.Kind() == reflect.Slice && rv.IsNil() {
+			return nil, nil
+		}
+		out := make([]interface{}, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			decoded, err := d.elem.decode(rv.Index(i).Interface())
+			if err != nil {
+				return nil, err
+			}
+			out[i] = decoded
+		}
+		return out, nil
+	}
+	if d.isBytes {
+		switch v := value.(type) {
+		case []byte:
+			if v == nil {
+				return nil, nil
+			}
+			return v, nil
+		case string:
+			decoded, err := decodeBase64Bytes(v)
+			if err != nil {
+				return nil, fmt.Errorf("failed to decode base64 BYTES value for column %s: %w", d.columnName, err)
+			}
+			return decoded, nil
+		}
+		return value, nil
+	}
+	if len(d.fieldsByLower) > 0 {
+		switch sv := value.(type) {
+		case []map[string]interface{}:
+			if sv == nil {
+				return nil, nil
+			}
+			out := make([]map[string]interface{}, len(sv))
+			for i, entry := range sv {
+				cloned := make(map[string]interface{}, len(entry))
+				for k, v := range entry {
+					if child, ok := d.fieldsByLower[strings.ToLower(k)]; ok {
+						decoded, err := child.decode(v)
+						if err != nil {
+							return nil, err
+						}
+						cloned[k] = decoded
+					} else {
+						cloned[k] = v
+					}
+				}
+				out[i] = cloned
+			}
+			return out, nil
+		case map[string]interface{}:
+			if sv == nil {
+				return nil, nil
+			}
+			cloned := make(map[string]interface{}, len(sv))
+			for k, v := range sv {
+				if child, ok := d.fieldsByLower[strings.ToLower(k)]; ok {
+					decoded, err := child.decode(v)
+					if err != nil {
+						return nil, err
+					}
+					cloned[k] = decoded
+				} else {
+					cloned[k] = v
+				}
+			}
+			return cloned, nil
+		}
+	}
+	return value, nil
 }
 
 // jsonColumnText returns the JSON text for a value bound to a JSON column.

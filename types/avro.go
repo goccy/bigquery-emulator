@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -72,7 +73,14 @@ func (t *AVROType) CastValue(v string) (interface{}, error) {
 	case FieldJSON:
 		return v, nil
 	case FieldBytes:
-		return []byte(v), nil
+		decoded, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode base64 BYTES value: %w", err)
+		}
+		if decoded == nil {
+			return []byte{}, nil
+		}
+		return decoded, nil
 	case FieldNumeric, FieldBignumeric:
 		r := new(big.Rat)
 		r.SetString(v)

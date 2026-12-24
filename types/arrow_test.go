@@ -1,6 +1,8 @@
 package types
 
 import (
+	"bytes"
+	"encoding/base64"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -110,4 +112,70 @@ func TestAppendDateBoundaryValues(t *testing.T) {
 		rec.Release()
 		builder.Release()
 	}
+}
+
+func TestBytesArrowAndAvroDecodeBase64(t *testing.T) {
+	raw := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+
+	t.Run("Arrow BinaryBuilder decodes base64", func(t *testing.T) {
+		schema := arrowSchemaFor(t,
+			&bigqueryv2.TableFieldSchema{Name: "b", Type: "BYTES", Mode: "NULLABLE"},
+		)
+		builder := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+		defer builder.Release()
+
+		empty := ""
+		if err := AppendValueToARROWBuilder(&encoded, builder.Field(0)); err != nil {
+			t.Fatalf("append non-empty BYTES: %v", err)
+		}
+		if err := AppendValueToARROWBuilder(&empty, builder.Field(0)); err != nil {
+			t.Fatalf("append empty BYTES: %v", err)
+		}
+		if err := AppendValueToARROWBuilder(nil, builder.Field(0)); err != nil {
+			t.Fatalf("append null BYTES: %v", err)
+		}
+		bad := "!!!invalid!!!"
+		if err := AppendValueToARROWBuilder(&bad, builder.Field(0)); err == nil {
+			t.Fatal("expected error for invalid base64 in Arrow BinaryBuilder")
+		}
+
+		rec := builder.NewRecord()
+		defer rec.Release()
+		col := rec.Column(0).(*array.Binary)
+		if !bytes.Equal(col.Value(0), raw) {
+			t.Errorf("row 0 = %x, want %x", col.Value(0), raw)
+		}
+		if col.IsNull(1) || len(col.Value(1)) != 0 {
+			t.Errorf("row 1 isNull=%v len=%d, want non-null empty", col.IsNull(1), len(col.Value(1)))
+		}
+		if !col.IsNull(2) {
+			t.Errorf("row 2 isNull=false, want true")
+		}
+	})
+
+	t.Run("AVROType CastValue decodes base64", func(t *testing.T) {
+		avroType := &AVROType{
+			TypeSchema: &bigqueryv2.TableFieldSchema{Name: "b", Type: "BYTES", Mode: "NULLABLE"},
+		}
+		got, err := avroType.CastValue(encoded)
+		if err != nil {
+			t.Fatalf("CastValue non-empty: %v", err)
+		}
+		if b, ok := got.([]byte); !ok || !bytes.Equal(b, raw) {
+			t.Errorf("got %#v, want %x", got, raw)
+		}
+
+		gotEmpty, err := avroType.CastValue("")
+		if err != nil {
+			t.Fatalf("CastValue empty: %v", err)
+		}
+		if b, ok := gotEmpty.([]byte); !ok || b == nil || len(b) != 0 {
+			t.Errorf("got empty %#v, want non-nil empty []byte", gotEmpty)
+		}
+
+		if _, err := avroType.CastValue("!!!invalid!!!"); err == nil {
+			t.Fatal("expected error for invalid base64 in AVROType.CastValue")
+		}
+	})
 }

@@ -466,6 +466,172 @@ func schemaColumns(fields []*bigqueryv2.TableFieldSchema) []*types.Column {
 	return columns
 }
 
+// parquetBytesConverter converts raw Go strings emitted by parquet-go for
+// BYTE_ARRAY fields into []byte only for columns that contain BYTES.
+type parquetBytesConverter struct {
+	columnName    string
+	isBytes       bool
+	isRepeated    bool
+	elem          *parquetBytesConverter
+	fieldsByLower map[string]*parquetBytesConverter
+}
+
+func compileParquetBytesConverter(col *types.Column) *parquetBytesConverter {
+	if col == nil {
+		return nil
+	}
+	if strings.EqualFold(string(col.Mode), string(types.RepeatedMode)) {
+		elemCol := *col
+		elemCol.Mode = types.NullableMode
+		elem := compileParquetBytesConverter(&elemCol)
+		if elem == nil {
+			return nil
+		}
+		return &parquetBytesConverter{
+			columnName: col.Name,
+			isRepeated: true,
+			elem:       elem,
+		}
+	}
+	if strings.EqualFold(string(col.Type), string(types.BYTES)) {
+		return &parquetBytesConverter{
+			columnName: col.Name,
+			isBytes:    true,
+		}
+	}
+	if strings.EqualFold(string(col.Type), string(types.STRUCT)) ||
+		strings.EqualFold(string(col.Type), string(types.RECORD)) {
+		var fieldsByLower map[string]*parquetBytesConverter
+		for _, f := range col.Fields {
+			if child := compileParquetBytesConverter(f); child != nil {
+				if fieldsByLower == nil {
+					fieldsByLower = make(map[string]*parquetBytesConverter, len(col.Fields))
+				}
+				fieldsByLower[strings.ToLower(f.Name)] = child
+			}
+		}
+		if len(fieldsByLower) == 0 {
+			return nil
+		}
+		return &parquetBytesConverter{
+			columnName:    col.Name,
+			fieldsByLower: fieldsByLower,
+		}
+	}
+	return nil
+}
+
+func compileParquetRowBytesConverters(columns []*types.Column) ([]*parquetBytesConverter, map[string]*parquetBytesConverter) {
+	var converters []*parquetBytesConverter
+	var byLower map[string]*parquetBytesConverter
+	for _, col := range columns {
+		conv := compileParquetBytesConverter(col)
+		if conv == nil {
+			continue
+		}
+		converters = append(converters, conv)
+		if byLower == nil {
+			byLower = make(map[string]*parquetBytesConverter, len(columns))
+		}
+		byLower[strings.ToLower(col.Name)] = conv
+	}
+	return converters, byLower
+}
+
+func convertParquetBytesInRow(converters []*parquetBytesConverter, byLower map[string]*parquetBytesConverter, row map[string]interface{}) {
+	if len(converters) == 0 || len(row) == 0 {
+		return
+	}
+	matched := 0
+	for _, conv := range converters {
+		if v, ok := row[conv.columnName]; ok {
+			matched++
+			if v != nil {
+				row[conv.columnName] = conv.convert(v)
+			}
+		}
+	}
+	if matched == len(converters) {
+		return
+	}
+	// Case-insensitive fallback when Parquet column casing differs from the BigQuery schema.
+	for k, v := range row {
+		conv, ok := byLower[strings.ToLower(k)]
+		if !ok || k == conv.columnName {
+			continue
+		}
+		if v != nil {
+			row[conv.columnName] = conv.convert(v)
+		} else {
+			row[conv.columnName] = nil
+		}
+		delete(row, k)
+	}
+}
+
+func (c *parquetBytesConverter) convert(v interface{}) interface{} {
+	if c == nil || v == nil {
+		return v
+	}
+	if c.isRepeated {
+		switch s := v.(type) {
+		case []string:
+			if s == nil {
+				return nil
+			}
+			out := make([]interface{}, len(s))
+			for i, item := range s {
+				out[i] = c.elem.convert(item)
+			}
+			return out
+		case []interface{}:
+			if s == nil {
+				return nil
+			}
+			for i, item := range s {
+				s[i] = c.elem.convert(item)
+			}
+			return s
+		}
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+			if _, isRawBytes := v.([]byte); !isRawBytes {
+				if rv.Kind() == reflect.Slice && rv.IsNil() {
+					return nil
+				}
+				out := make([]interface{}, rv.Len())
+				for i := 0; i < rv.Len(); i++ {
+					out[i] = c.elem.convert(rv.Index(i).Interface())
+				}
+				return out
+			}
+		}
+		return v
+	}
+	if c.isBytes {
+		if s, ok := v.(string); ok {
+			if len(s) == 0 {
+				return []byte{}
+			}
+			return []byte(s)
+		}
+		return v
+	}
+	if len(c.fieldsByLower) > 0 {
+		if m, ok := v.(map[string]interface{}); ok && m != nil {
+			for k, fv := range m {
+				if fv == nil {
+					continue
+				}
+				if child, ok := c.fieldsByLower[strings.ToLower(k)]; ok {
+					m[k] = child.convert(fv)
+				}
+			}
+		}
+	}
+	return v
+}
+
 func columnsFromCSVHeader(header []string, columnToType map[string]types.Type) ([]*types.Column, bool) {
 	columns := make([]*types.Column, 0, len(header))
 	for _, col := range header {
@@ -626,7 +792,12 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 		reader := parquet.NewReader(bytes.NewReader(b))
 		defer reader.Close()
 
-		columns = schemaColumns(load.Schema.Fields)
+		schemaFields := tableContent.Schema.Fields
+		if load.Schema != nil && len(load.Schema.Fields) > 0 {
+			schemaFields = load.Schema.Fields
+		}
+		columns = schemaColumns(schemaFields)
+		parquetBytesConverters, parquetBytesByLower := compileParquetRowBytesConverters(columns)
 
 		for i := 0; i < int(reader.NumRows()); i++ {
 			var rowData interface{}
@@ -634,8 +805,14 @@ func (h *uploadContentHandler) Handle(ctx context.Context, r *uploadContentReque
 			if err != nil {
 				return err
 			}
-
-			data = append(data, rowData.(map[string]interface{}))
+			rowMap := rowData.(map[string]interface{})
+			// parquet-go decodes BYTE_ARRAY into interface{} as raw Go strings.
+			// Convert BYTES columns to []byte so AddTableData treats them as raw
+			// binary rather than base64-encoded REST strings.
+			if len(parquetBytesConverters) > 0 {
+				convertParquetBytesInRow(parquetBytesConverters, parquetBytesByLower, rowMap)
+			}
+			data = append(data, rowMap)
 		}
 	case "NEWLINE_DELIMITED_JSON":
 		columns = schemaColumns(tableContent.Schema.Fields)

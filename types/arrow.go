@@ -1,6 +1,7 @@
 package types
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strconv"
 
@@ -158,7 +159,11 @@ func AppendValueToARROWBuilder(ptrv *string, builder array.Builder) error {
 		b.Append(n)
 		return nil
 	case *array.BinaryBuilder:
-		b.Append([]byte(v))
+		decoded, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			return fmt.Errorf("failed to decode base64 BYTES value: %w", err)
+		}
+		b.Append(decoded)
 		return nil
 	case *array.Date32Builder:
 		t, err := parseDate(v)

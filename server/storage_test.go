@@ -4,9 +4,11 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
 	"github.com/GoogleCloudPlatform/golang-samples/bigquery/snippets/managedwriter/exampleproto"
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/goccy/bigquery-emulator/server"
@@ -893,4 +896,337 @@ func TestCreateReadSessionDefaultsToOneStream(t *testing.T) {
 	if got := len(session.GetStreams()); got != 1 {
 		t.Fatalf("session has %d streams; want 1 (unset MaxStreamCount must default to one)", got)
 	}
+}
+
+// TestStorageReadAndWriteBytesRoundTrip verifies that raw BYTES written via
+// Storage Write API (and tabledata.insertAll) come back as exact raw bytes
+// through Storage Read API (AVRO and ARROW) as well as jobs.query and
+// jobs.insert dynamic destination tables.
+func TestStorageReadAndWriteBytesRoundTrip(t *testing.T) {
+	const (
+		projectID = "test"
+		datasetID = "storage_bytes_ds"
+		tableID   = "events"
+	)
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bqServer.Load(
+		server.StructSource(
+			types.NewProject(
+				projectID,
+				types.NewDataset(
+					datasetID,
+					types.NewTable(
+						tableID,
+						[]*types.Column{
+							types.NewColumn("row_num", types.INT64),
+							types.NewColumn("int64_col", types.INT64),
+							types.NewColumn("bytes_col", types.BYTES),
+						},
+						nil,
+					),
+				),
+			),
+		),
+	); err != nil {
+		t.Fatal(err)
+	}
+	testServer := bqServer.TestServer()
+	defer func() {
+		testServer.Close()
+		bqServer.Close()
+	}()
+
+	grpcOpts, err := testServer.GRPCClientOptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeClient, err := managedwriter.NewClient(ctx, projectID, grpcOpts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writeClient.Close()
+
+	readClient, err := bqStorage.NewBigQueryReadClient(ctx, grpcOpts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readClient.Close()
+
+	bqClient, err := bigquery.NewClient(
+		ctx,
+		projectID,
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bqClient.Close()
+
+	wantBytes := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	wantB64 := base64.StdEncoding.EncodeToString(wantBytes)
+
+	// Write row 1 (non-empty binary), row 2 (empty []byte{}), row 3 (NULL) via Storage Write API.
+	m := &exampleproto.SampleData{}
+	descriptorProto, err := adapt.NormalizeDescriptor(m.ProtoReflect().Descriptor())
+	if err != nil {
+		t.Fatalf("NormalizeDescriptor: %v", err)
+	}
+	fullTableName := fmt.Sprintf("projects/%s/datasets/%s/tables/%s", projectID, datasetID, tableID)
+	stream, err := writeClient.NewManagedStream(
+		ctx,
+		managedwriter.WithType(managedwriter.DefaultStream),
+		managedwriter.WithDestinationTable(fullTableName),
+		managedwriter.WithSchemaDescriptor(descriptorProto),
+	)
+	if err != nil {
+		t.Fatalf("NewManagedStream: %v", err)
+	}
+	defer stream.Close()
+
+	row1, err := proto.Marshal(&exampleproto.SampleData{RowNum: proto.Int64(1), Int64Col: proto.Int64(1), BytesCol: wantBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row2, err := proto.Marshal(&exampleproto.SampleData{RowNum: proto.Int64(2), Int64Col: proto.Int64(2), BytesCol: []byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row3, err := proto.Marshal(&exampleproto.SampleData{RowNum: proto.Int64(3), Int64Col: proto.Int64(3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := stream.AppendRows(ctx, [][]byte{row1, row2, row3})
+	if err != nil {
+		t.Fatalf("AppendRows: %v", err)
+	}
+	if _, err := res.GetResult(ctx); err != nil {
+		t.Fatalf("AppendRows GetResult: %v", err)
+	}
+
+	// Verify jobs.query sees exact raw bytes and BYTE_LENGTH.
+	it, err := bqClient.Query(fmt.Sprintf("SELECT int64_col, BYTE_LENGTH(bytes_col), bytes_col FROM `%s.%s` ORDER BY int64_col", datasetID, tableID)).Read(ctx)
+	if err != nil {
+		t.Fatalf("jobs.query: %v", err)
+	}
+	var qRows [][]bigquery.Value
+	for {
+		var r []bigquery.Value
+		if err := it.Next(&r); err == iterator.Done {
+			break
+		} else if err != nil {
+			t.Fatalf("jobs.query next: %v", err)
+		}
+		qRows = append(qRows, r)
+	}
+	if len(qRows) != 3 {
+		t.Fatalf("jobs.query returned %d rows, want 3", len(qRows))
+	}
+	if gotLen, ok := qRows[0][1].(int64); !ok || gotLen != int64(len(wantBytes)) {
+		t.Errorf("jobs.query row 1 BYTE_LENGTH = %v, want %d", qRows[0][1], len(wantBytes))
+	}
+	if got, ok := qRows[0][2].([]byte); !ok || !bytes.Equal(got, wantBytes) {
+		t.Errorf("jobs.query row 1 bytes = %x, want %x", got, wantBytes)
+	}
+
+	// Verify jobs.insert dynamic destination table preserves single-base64 from Storage Write rows.
+	status, jobBody := httpJSON(t, http.MethodPost,
+		fmt.Sprintf("%s/bigquery/v2/projects/%s/jobs", testServer.URL, projectID),
+		fmt.Sprintf(`{"jobReference":{"jobId":"job-storage-write-bytes"},"configuration":{"query":{"query":"SELECT bytes_col FROM %s.%s WHERE int64_col = 1","useLegacySql":false}}}`, datasetID, tableID),
+		nil,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("jobs.insert status = %d, body = %v", status, jobBody)
+	}
+	cfg, ok := jobBody["configuration"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing configuration: %v", jobBody)
+	}
+	qCfg, ok := cfg["query"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing query config: %v", cfg)
+	}
+	dest, ok := qCfg["destinationTable"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing destinationTable: %v", qCfg)
+	}
+	status, tdBody := httpJSON(t, http.MethodGet,
+		fmt.Sprintf("%s/bigquery/v2/projects/%s/datasets/%s/tables/%s/data",
+			testServer.URL, dest["projectId"], dest["datasetId"], dest["tableId"]),
+		"", nil,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("tabledata.list status = %d, body = %v", status, tdBody)
+	}
+	if tdRows := queryRows(t, tdBody); len(tdRows) != 1 || tdRows[0][0] != wantB64 {
+		t.Errorf("dynamic destination tabledata.list = %v, want [[%s]]", tdRows, wantB64)
+	}
+
+	// Verify Storage Read API (AVRO) returns raw bytes, not ASCII base64 text.
+	t.Run("Storage Read AVRO", func(t *testing.T) {
+		session, err := readClient.CreateReadSession(ctx, &storagepb.CreateReadSessionRequest{
+			Parent: fmt.Sprintf("projects/%s", projectID),
+			ReadSession: &storagepb.ReadSession{
+				Table:      fullTableName,
+				DataFormat: storagepb.DataFormat_AVRO,
+				ReadOptions: &storagepb.ReadSession_TableReadOptions{
+					SelectedFields: []string{"int64_col", "bytes_col"},
+				},
+			},
+			MaxStreamCount: 1,
+		}, rpcOpts)
+		if err != nil {
+			t.Fatalf("CreateReadSession AVRO: %v", err)
+		}
+		codec, err := goavro.NewCodec(session.GetAvroSchema().GetSchema())
+		if err != nil {
+			t.Fatalf("NewCodec: %v", err)
+		}
+		rowStream, err := readClient.ReadRows(ctx, &storagepb.ReadRowsRequest{
+			ReadStream: session.GetStreams()[0].GetName(),
+		}, rpcOpts)
+		if err != nil {
+			t.Fatalf("ReadRows AVRO: %v", err)
+		}
+		gotByID := map[int64]any{}
+		for {
+			resp, err := rowStream.Recv()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Recv AVRO: %v", err)
+			}
+			rawAvro := resp.GetAvroRows().GetSerializedBinaryRows()
+			for len(rawAvro) > 0 {
+				datum, rest, err := codec.NativeFromBinary(rawAvro)
+				if err != nil {
+					t.Fatalf("NativeFromBinary: %v", err)
+				}
+				rec, ok := datum.(map[string]any)
+				if !ok {
+					t.Fatalf("AVRO datum = %T (%#v), want map[string]any", datum, datum)
+				}
+				idUnion, ok := rec["int64_col"].(map[string]any)
+				if !ok {
+					t.Fatalf("AVRO int64_col = %T (%#v), want map[string]any", rec["int64_col"], rec["int64_col"])
+				}
+				id, ok := idUnion["long"].(int64)
+				if !ok {
+					t.Fatalf("AVRO int64_col.long = %T (%#v), want int64", idUnion["long"], idUnion["long"])
+				}
+				if rec["bytes_col"] == nil {
+					gotByID[id] = nil
+				} else {
+					bUnion, ok := rec["bytes_col"].(map[string]any)
+					if !ok {
+						t.Fatalf("AVRO bytes_col = %T (%#v), want map[string]any", rec["bytes_col"], rec["bytes_col"])
+					}
+					b, ok := bUnion["bytes"].([]byte)
+					if !ok {
+						t.Fatalf("AVRO bytes_col.bytes = %T (%#v), want []byte", bUnion["bytes"], bUnion["bytes"])
+					}
+					gotByID[id] = b
+				}
+				rawAvro = rest
+			}
+		}
+		if b, ok := gotByID[1].([]byte); !ok || !bytes.Equal(b, wantBytes) {
+			t.Errorf("AVRO row 1 bytes_col = %#v, want %x", gotByID[1], wantBytes)
+		}
+		if b, ok := gotByID[2].([]byte); !ok || len(b) != 0 {
+			t.Errorf("AVRO row 2 bytes_col = %#v, want empty []byte", gotByID[2])
+		}
+		if gotByID[3] != nil {
+			t.Errorf("AVRO row 3 bytes_col = %#v, want nil", gotByID[3])
+		}
+	})
+
+	// Verify Storage Read API (ARROW) returns raw bytes, not ASCII base64 text.
+	t.Run("Storage Read ARROW", func(t *testing.T) {
+		session, err := readClient.CreateReadSession(ctx, &storagepb.CreateReadSessionRequest{
+			Parent: fmt.Sprintf("projects/%s", projectID),
+			ReadSession: &storagepb.ReadSession{
+				Table:      fullTableName,
+				DataFormat: storagepb.DataFormat_ARROW,
+				ReadOptions: &storagepb.ReadSession_TableReadOptions{
+					SelectedFields: []string{"int64_col", "bytes_col"},
+				},
+			},
+			MaxStreamCount: 1,
+		}, rpcOpts)
+		if err != nil {
+			t.Fatalf("CreateReadSession ARROW: %v", err)
+		}
+		mem := memory.NewGoAllocator()
+		schemaReader, err := ipc.NewReader(bytes.NewBuffer(session.GetArrowSchema().GetSerializedSchema()), ipc.WithAllocator(mem))
+		if err != nil {
+			t.Fatalf("ipc schema reader: %v", err)
+		}
+		aschema := schemaReader.Schema()
+		schemaReader.Release()
+
+		rowStream, err := readClient.ReadRows(ctx, &storagepb.ReadRowsRequest{
+			ReadStream: session.GetStreams()[0].GetName(),
+		}, rpcOpts)
+		if err != nil {
+			t.Fatalf("ReadRows ARROW: %v", err)
+		}
+		type arrowVal struct {
+			isNull bool
+			data   []byte
+		}
+		gotByID := map[int64]arrowVal{}
+		for {
+			resp, err := rowStream.Recv()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Recv ARROW: %v", err)
+			}
+			batchBytes := resp.GetArrowRecordBatch().GetSerializedRecordBatch()
+			if len(batchBytes) == 0 {
+				continue
+			}
+			r, err := ipc.NewReader(bytes.NewBuffer(batchBytes), ipc.WithAllocator(mem), ipc.WithSchema(aschema))
+			if err != nil {
+				t.Fatalf("ipc batch reader: %v", err)
+			}
+			for r.Next() {
+				rec := r.Record()
+				idCol, ok := rec.Column(0).(*array.Int64)
+				if !ok {
+					t.Fatalf("ARROW col 0 = %T, want *array.Int64", rec.Column(0))
+				}
+				bCol, ok := rec.Column(1).(*array.Binary)
+				if !ok {
+					t.Fatalf("ARROW col 1 = %T, want *array.Binary", rec.Column(1))
+				}
+				for i := 0; i < int(rec.NumRows()); i++ {
+					id := idCol.Value(i)
+					if bCol.IsNull(i) {
+						gotByID[id] = arrowVal{isNull: true}
+					} else {
+						cp := append([]byte(nil), bCol.Value(i)...)
+						gotByID[id] = arrowVal{data: cp}
+					}
+				}
+			}
+			r.Release()
+		}
+		if v := gotByID[1]; v.isNull || !bytes.Equal(v.data, wantBytes) {
+			t.Errorf("ARROW row 1 bytes_col = %+v, want %x", v, wantBytes)
+		}
+		if v := gotByID[2]; v.isNull || len(v.data) != 0 {
+			t.Errorf("ARROW row 2 bytes_col = %+v, want non-null empty", v)
+		}
+		if v := gotByID[3]; !v.isNull {
+			t.Errorf("ARROW row 3 bytes_col = %+v, want null", v)
+		}
+	})
 }
