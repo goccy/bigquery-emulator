@@ -708,6 +708,46 @@ func isFormatOptionsUseInt64Timestamp(r *http.Request) bool {
 	return parseQueryValueAsBool(r, formatOptionsUseInt64TimestampParam)
 }
 
+// defaultJobLocation is where real BigQuery runs a job whose request names
+// no location and whose datasets are in the default US multi-region.
+const defaultJobLocation = "US"
+
+// jobLocation is the location a job reports: the one its request named, else
+// the default. Real BigQuery always returns a location, and clients pass it
+// back on every later call on the job (jobs.get, getQueryResults).
+func jobLocation(requested string) string {
+	if requested == "" {
+		return defaultJobLocation
+	}
+	return requested
+}
+
+// parsePageQuery reads a list call's paging parameters. The page tokens this
+// server hands out are the next row's index, so a pageToken stands in for
+// startIndex.
+func parsePageQuery(r *http.Request) (startIndex, maxResults uint64, hasMaxResults bool) {
+	maxResults, hasMaxResults = parseQueryValueAsUint64(r, "maxResults")
+	startIndex, _ = parseQueryValueAsUint64(r, "startIndex")
+	if token, ok := parseQueryValueAsUint64(r, "pageToken"); ok {
+		startIndex = token
+	}
+	return startIndex, maxResults, hasMaxResults
+}
+
+// pageBounds is the [start, end) slice of total rows one page returns, and
+// the token for the next page, empty on the last one.
+func pageBounds(total, startIndex, maxResults uint64, hasMaxResults bool) (start, end uint64, pageToken string) {
+	start = min(startIndex, total)
+	end = total
+	if hasMaxResults {
+		end = min(start+maxResults, total)
+	}
+	if end < total {
+		pageToken = strconv.FormatUint(end, 10)
+	}
+	return start, end, pageToken
+}
+
 // parseQueryValueAsUint64 reads an unsigned integer query parameter, reporting
 // whether it was present and valid.
 func parseQueryValueAsUint64(r *http.Request, key string) (uint64, bool) {
@@ -1205,12 +1245,7 @@ func (h *jobsGetQueryResultsHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	server := serverFromContext(ctx)
 	project := projectFromContext(ctx)
 	job := jobFromContext(ctx)
-	maxResults, hasMaxResults := parseQueryValueAsUint64(r, "maxResults")
-	startIndex, _ := parseQueryValueAsUint64(r, "startIndex")
-	// The page token returned by this handler is simply the next row index.
-	if token, ok := parseQueryValueAsUint64(r, "pageToken"); ok {
-		startIndex = token
-	}
+	startIndex, maxResults, hasMaxResults := parsePageQuery(r)
 	res, err := h.Handle(ctx, &jobsGetQueryResultsRequest{
 		server:            server,
 		project:           project,
@@ -1249,22 +1284,7 @@ func (h *jobsGetQueryResultsHandler) Handle(ctx context.Context, r *jobsGetQuery
 	// then fetch the rows through a separate, paged request; returning every
 	// row on the completion poll hands them rows in a format they did not ask
 	// for.
-	total := uint64(len(rows))
-	start := r.startIndex
-	if start > total {
-		start = total
-	}
-	end := total
-	pageToken := ""
-	if r.hasMaxResults {
-		end = start + r.maxResults
-		if end > total {
-			end = total
-		}
-		if end < total {
-			pageToken = strconv.FormatUint(end, 10)
-		}
-	}
+	start, end, pageToken := pageBounds(uint64(len(rows)), r.startIndex, r.maxResults, r.hasMaxResults)
 	return &internaltypes.GetQueryResultsResponse{
 		JobReference: &bigqueryv2.JobReference{
 			ProjectId: r.project.ID,
@@ -1491,9 +1511,9 @@ func (h *jobsInsertHandler) importFromGCS(ctx context.Context, r *jobsInsertRequ
 	)
 	job.Status = &bigqueryv2.JobStatus{State: "DONE"}
 	job.Statistics = &bigqueryv2.JobStatistics{
-		CreationTime: startTime.Unix(),
-		StartTime:    startTime.Unix(),
-		EndTime:      endTime.Unix(),
+		CreationTime: startTime.UnixMilli(),
+		StartTime:    startTime.UnixMilli(),
+		EndTime:      endTime.UnixMilli(),
 	}
 	conn, err := r.server.connMgr.Connection(ctx, r.project.ID, "")
 	if err != nil {
@@ -1607,9 +1627,9 @@ func (h *jobsInsertHandler) exportToGCS(ctx context.Context, r *jobsInsertReques
 	)
 	job.Status = &bigqueryv2.JobStatus{State: "DONE"}
 	job.Statistics = &bigqueryv2.JobStatistics{
-		CreationTime: startTime.Unix(),
-		StartTime:    startTime.Unix(),
-		EndTime:      endTime.Unix(),
+		CreationTime: startTime.UnixMilli(),
+		StartTime:    startTime.UnixMilli(),
+		EndTime:      endTime.UnixMilli(),
 	}
 	if err := r.project.AddJob(
 		ctx,
@@ -1721,6 +1741,9 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 	job := r.job
 	if job.Configuration == nil {
 		return nil, fmt.Errorf("unspecified job configuration")
+	}
+	if job.JobReference != nil {
+		job.JobReference.Location = jobLocation(job.JobReference.Location)
 	}
 	if job.Configuration.Query == nil {
 		if job.Configuration.Load != nil && len(job.Configuration.Load.SourceUris) != 0 {
@@ -1844,9 +1867,9 @@ func (h *jobsInsertHandler) Handle(ctx context.Context, r *jobsInsertRequest) (*
 			TotalBytesBilled:    totalBytes,
 			TotalBytesProcessed: totalBytes,
 		},
-		CreationTime:        startTime.Unix(),
-		StartTime:           startTime.Unix(),
-		EndTime:             endTime.Unix(),
+		CreationTime:        startTime.UnixMilli(),
+		StartTime:           startTime.UnixMilli(),
+		EndTime:             endTime.UnixMilli(),
 		TotalBytesProcessed: totalBytes,
 	}
 	if err := r.project.AddJob(
@@ -2175,7 +2198,7 @@ func (h *jobsQueryHandler) Handle(ctx context.Context, r *jobsQueryRequest) (*in
 		JobReference: &bigqueryv2.JobReference{
 			ProjectId: r.project.ID,
 			JobId:     jobID,
-			Location:  r.queryRequest.Location,
+			Location:  jobLocation(r.queryRequest.Location),
 		},
 		Configuration: &bigqueryv2.JobConfiguration{
 			JobType: "QUERY",
@@ -2195,9 +2218,9 @@ func (h *jobsQueryHandler) Handle(ctx context.Context, r *jobsQueryRequest) (*in
 				TotalBytesBilled:    totalBytes,
 				TotalBytesProcessed: totalBytes,
 			},
-			CreationTime:        startTime.Unix(),
-			StartTime:           startTime.Unix(),
-			EndTime:             endTime.Unix(),
+			CreationTime:        startTime.UnixMilli(),
+			StartTime:           startTime.UnixMilli(),
+			EndTime:             endTime.UnixMilli(),
 			TotalBytesProcessed: totalBytes,
 		},
 		SelfLink: fmt.Sprintf(
@@ -2862,12 +2885,16 @@ func (h *tabledataListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	project := projectFromContext(ctx)
 	dataset := datasetFromContext(ctx)
 	table := tableFromContext(ctx)
+	startIndex, maxResults, hasMaxResults := parsePageQuery(r)
 	res, err := h.Handle(ctx, &tabledataListRequest{
 		server:            server,
 		project:           project,
 		dataset:           dataset,
 		table:             table,
 		useInt64Timestamp: isFormatOptionsUseInt64Timestamp(r),
+		maxResults:        maxResults,
+		hasMaxResults:     hasMaxResults,
+		startIndex:        startIndex,
 	})
 	if err != nil {
 		errorResponse(ctx, w, errInternalError(err.Error()))
@@ -2882,6 +2909,9 @@ type tabledataListRequest struct {
 	dataset           *metadata.Dataset
 	table             *metadata.Table
 	useInt64Timestamp bool
+	maxResults        uint64
+	hasMaxResults     bool
+	startIndex        uint64
 }
 
 func (h *tabledataListHandler) Handle(ctx context.Context, r *tabledataListRequest) (*internaltypes.TableDataList, error) {
@@ -2906,9 +2936,12 @@ func (h *tabledataListHandler) Handle(ctx context.Context, r *tabledataListReque
 		return nil, err
 	}
 
+	rows := internaltypes.Format(response.Schema, response.Rows, r.useInt64Timestamp)
+	start, end, pageToken := pageBounds(uint64(len(rows)), r.startIndex, r.maxResults, r.hasMaxResults)
 	return &internaltypes.TableDataList{
-		Rows:      internaltypes.Format(response.Schema, response.Rows, r.useInt64Timestamp),
+		Rows:      rows[start:end],
 		TotalRows: response.TotalRows,
+		PageToken: pageToken,
 	}, nil
 }
 

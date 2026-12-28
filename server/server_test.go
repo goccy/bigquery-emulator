@@ -4797,3 +4797,161 @@ func TestExportDataStatement(t *testing.T) {
 		}
 	})
 }
+
+// newJobsTestClient serves one dataset holding table t, whose ids are
+// 1..5, and returns a Go client and the server's base URL.
+func newJobsTestClient(t *testing.T) (*bigquery.Client, string) {
+	t.Helper()
+	ctx := context.Background()
+	bqServer, err := server.New(server.TempStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := types.Data{}
+	for i := int64(1); i <= 5; i++ {
+		data = append(data, map[string]interface{}{"id": i})
+	}
+	if err := bqServer.Load(server.StructSource(types.NewProject("test",
+		types.NewDataset("dataset1",
+			types.NewTable("t", []*types.Column{types.NewColumn("id", types.INT64)}, data),
+		),
+	))); err != nil {
+		t.Fatal(err)
+	}
+	testServer := bqServer.TestServer()
+	client, err := bigquery.NewClient(ctx, "test",
+		option.WithEndpoint(testServer.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		testServer.Close()
+		bqServer.Close()
+	})
+	return client, testServer.URL
+}
+
+// Real BigQuery always reports where a job ran, the US multi-region when the
+// request names no location, and the Go client keeps that location for every
+// later call on the job.
+func TestJobReportsALocationWhenTheRequestNamesNone(t *testing.T) {
+	ctx := context.Background()
+	client, _ := newJobsTestClient(t)
+
+	job, err := client.Query("SELECT id FROM dataset1.t").Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := job.Location(); got != "US" {
+		t.Errorf("jobs.insert location = %q; want %q", got, "US")
+	}
+
+	it, err := client.Query("SELECT id FROM dataset1.t").Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := it.SourceJob().Location(); got != "US" {
+		t.Errorf("jobs.query location = %q; want %q", got, "US")
+	}
+}
+
+func TestJobKeepsTheLocationTheRequestNames(t *testing.T) {
+	ctx := context.Background()
+	client, _ := newJobsTestClient(t)
+
+	q := client.Query("SELECT id FROM dataset1.t")
+	q.Location = "us-central1"
+	job, err := q.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := job.Location(); got != "us-central1" {
+		t.Errorf("location = %q; want %q", got, "us-central1")
+	}
+}
+
+// creationTime, startTime and endTime are milliseconds since the epoch
+// (https://cloud.google.com/bigquery/docs/reference/rest/v2/Job#JobStatistics).
+func TestJobStatisticsTimesAreMilliseconds(t *testing.T) {
+	ctx := context.Background()
+	client, _ := newJobsTestClient(t)
+
+	before := time.Now().Add(-time.Minute)
+	job, err := client.Query("SELECT id FROM dataset1.t").Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := job.Wait(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now().Add(time.Minute)
+	stats := status.Statistics
+	for name, got := range map[string]time.Time{
+		"creationTime": stats.CreationTime, "startTime": stats.StartTime, "endTime": stats.EndTime,
+	} {
+		if got.Before(before) || got.After(after) {
+			t.Errorf("%s = %v; want a time near now", name, got)
+		}
+	}
+}
+
+// tabledata.list honours maxResults, startIndex and the pageToken it hands
+// back (https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/list).
+func TestTabledataListPages(t *testing.T) {
+	_, base := newJobsTestClient(t)
+
+	list := func(query string) ([]string, string) {
+		t.Helper()
+		res, err := http.Get(base + "/bigquery/v2/projects/test/datasets/dataset1/tables/t/data?" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(res.Body)
+			t.Fatalf("GET ?%s: %d %s", query, res.StatusCode, body)
+		}
+		var page struct {
+			Rows []struct {
+				F []struct {
+					V string `json:"v"`
+				} `json:"f"`
+			} `json:"rows"`
+			TotalRows string `json:"totalRows"`
+			PageToken string `json:"pageToken"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&page); err != nil {
+			t.Fatal(err)
+		}
+		if page.TotalRows != "5" {
+			t.Errorf("?%s totalRows = %q; want 5", query, page.TotalRows)
+		}
+		var ids []string
+		for _, row := range page.Rows {
+			ids = append(ids, row.F[0].V)
+		}
+		return ids, page.PageToken
+	}
+
+	for _, tc := range []struct {
+		query     string
+		ids       []string
+		pageToken string
+	}{
+		{"", []string{"1", "2", "3", "4", "5"}, ""},
+		{"maxResults=2", []string{"1", "2"}, "2"},
+		{"maxResults=2&startIndex=1", []string{"2", "3"}, "3"},
+		{"maxResults=2&pageToken=4", []string{"5"}, ""},
+		{"startIndex=3", []string{"4", "5"}, ""},
+		{"startIndex=9", nil, ""},
+	} {
+		ids, token := list(tc.query)
+		if !reflect.DeepEqual(ids, tc.ids) || token != tc.pageToken {
+			t.Errorf("?%s = %v, pageToken %q; want %v, pageToken %q", tc.query, ids, token, tc.ids, tc.pageToken)
+		}
+	}
+}
