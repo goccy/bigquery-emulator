@@ -34,6 +34,7 @@ type (
 	TableDataList struct {
 		Rows      []*TableRow `json:"rows"`
 		TotalRows uint64      `json:"totalRows,string"`
+		PageToken string      `json:"pageToken,omitempty"`
 	}
 
 	TableRow struct {
